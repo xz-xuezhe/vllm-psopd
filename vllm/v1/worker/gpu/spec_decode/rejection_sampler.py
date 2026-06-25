@@ -57,6 +57,11 @@ class RejectionSampler:
                 dtype=torch.float32,
                 device=device,
             )
+        self.intervention_mode = getattr(spec_config, "intervention_mode", False)
+        self.intervention_k = getattr(spec_config, "intervention_k", 1.0)
+        self.return_intervention_info = getattr(
+            spec_config, "return_intervention_info", False
+        )
 
     def _get_logprobs_tensors(
         self,
@@ -112,7 +117,7 @@ class RejectionSampler:
             draft_sampled,
             input_batch.expanded_local_pos,
         )
-        sampled, num_sampled = rejection_sample(
+        sampled, num_sampled, token_source, teacher_logits = rejection_sample(
             processed_logits,
             draft_logits,
             draft_sampled,
@@ -126,6 +131,9 @@ class RejectionSampler:
             self.num_speculative_steps,
             self.synthetic_conditional_rates,
             use_fp64=self.sampler.use_fp64_gumbel,
+            intervention_mode=self.intervention_mode,
+            intervention_k=self.intervention_k,
+            return_intervention_info=self.return_intervention_info,
         )
         logprobs_tensors = self._get_logprobs_tensors(
             input_batch,
@@ -141,4 +149,7 @@ class RejectionSampler:
             logprobs_tensors=logprobs_tensors,
             num_nans=num_nans,
             num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            token_source=token_source,
+            teacher_logits=teacher_logits,
         )

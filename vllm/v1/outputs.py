@@ -280,6 +280,14 @@ class ModelRunnerOutput:
     # ``None`` when ``enable_return_routed_experts`` is off.
     routed_experts: RoutedExpertsLists | None = None
 
+    # Intervention-mode outputs (populated when
+    # SpeculativeConfig.intervention_mode=True and
+    # SpeculativeConfig.return_intervention_info=True).
+    # req_id -> list[int], per-position token source: 0=student, 1=teacher
+    token_sources: dict[str, list[int]] | None = None
+    # req_id -> np.ndarray[T, V], teacher logits at generated positions
+    teacher_logits: dict[str, np.ndarray] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
