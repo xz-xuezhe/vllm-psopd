@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import cloudpickle
+import torch
 import torch.nn as nn
 from pydantic import ValidationError
 from tqdm.auto import tqdm
@@ -898,6 +899,45 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin, OfflineInferenceMixin):
     def finish_weight_update(self) -> None:
         """Finish the current weight update."""
         self.llm_engine.collective_rpc("finish_weight_update")
+
+    def reload_draft_weights(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> None:
+        """Reload the draft (student) model weights via direct GPU copy.
+
+        Copies tensor data in-place: ``param.data.copy_(src.data)``.
+        Zero serialization, zero file I/O, ~milliseconds for any model size.
+
+        Delegates to the model runner via ``collective_rpc`` so that the
+        implementation can evolve to use ``weight_transfer_engine`` for
+        multi-GPU setups without changing the public API.
+
+        Args:
+            state_dict: PyTorch state dict with the updated student weights.
+        """
+        self.llm_engine.collective_rpc(
+            "reload_draft_weights",
+            kwargs={"state_dict": state_dict},
+        )
+
+    def set_intervention_k(self, k: float) -> None:
+        """Update the intervention coefficient for the next rollout.
+
+        This sets the per-step intervention_k override. The rejection
+        sampler reads this value at kernel launch time.
+
+        Args:
+            k: New intervention coefficient. k=1 gives standard
+                spec-decoding acceptance equivalence. k>1 increases
+                teacher intervention rate.
+        """
+        if k <= 0:
+            raise ValueError(f"intervention_k must be > 0, got {k}")
+        self.llm_engine.collective_rpc(
+            "set_intervention_k",
+            kwargs={"k": k},
+        )
 
     def __repr__(self) -> str:
         """Return a transformers-style hierarchical view of the model."""

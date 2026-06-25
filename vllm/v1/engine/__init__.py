@@ -195,6 +195,13 @@ class EngineCoreOutput(
     # A value greater than 0 indicates that the output is corrupted.
     num_nans_in_logits: int = 0
 
+    # Intervention-mode outputs (PSOPD). Populated only when
+    # speculative_config.intervention_mode = True.
+    # Per-position token source: 0=student, 1=teacher, -1=padding.
+    token_sources: list[int] | None = None
+    # Per-position teacher logits. Shape: [num_gen_tokens, vocab_size].
+    teacher_logits: np.ndarray | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

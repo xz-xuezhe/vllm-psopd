@@ -1339,6 +1339,8 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        token_sources = model_runner_output.token_sources
+        teacher_logits = model_runner_output.teacher_logits
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -1565,6 +1567,12 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        token_sources=token_sources.get(req_id)
+                        if token_sources
+                        else None,
+                        teacher_logits=teacher_logits.get(req_id)
+                        if teacher_logits
+                        else None,
                     )
                 )
             else:

@@ -261,6 +261,22 @@ class SpeculativeConfig:
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
+    intervention_mode: bool = False
+    """If True, the rejection sampler runs in intervention mode for on-policy
+    distillation: rejected draft tokens are resampled from the teacher (target)
+    distribution directly (not from the residual), and token sources are
+    recorded. When enabled, draft_sample_method is forced to 'probabilistic'."""
+    intervention_k: float = 1.0
+    """Scaling factor for the intervention probability:
+    P_intervene = min(k * max(0, 1 - (π_T / π_S)), 1).
+    k=1 gives standard spec-decoding acceptance equivalence.
+    k>1 increases intervention (more teacher correction)."""
+    return_intervention_info: bool = False
+    """If True, the rejection sampler returns per-token teacher logits and
+    token source masks alongside the sampled token ids. The teacher logits
+    are cached in GPU memory and asynchronously copied to CPU for use by
+    an external training loop."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -1009,6 +1025,20 @@ class SpeculativeConfig:
                 "synthetic_acceptance_rates / synthetic_acceptance_length "
                 "are only valid with rejection_sample_method='synthetic'."
             )
+
+        if self.intervention_mode:
+            if self.draft_sample_method != "probabilistic":
+                logger.warning(
+                    "intervention_mode=True requires draft_sample_method="
+                    "'probabilistic'. Overriding draft_sample_method from "
+                    "'%s' to 'probabilistic'.",
+                    self.draft_sample_method,
+                )
+                self.draft_sample_method = "probabilistic"
+            if self.intervention_k <= 0:
+                raise ValueError(
+                    f"intervention_k must be > 0, got {self.intervention_k}"
+                )
 
         if self.draft_model_config:
             self.draft_model_config.verify_with_parallel_config(

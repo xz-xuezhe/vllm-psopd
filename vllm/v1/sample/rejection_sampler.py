@@ -85,6 +85,20 @@ class RejectionSampler(nn.Module):
             )
         self.synthetic_mode = self.synthetic_conditional_rates is not None
 
+        self.intervention_mode = (
+            spec_config is not None
+            and getattr(spec_config, "intervention_mode", False)
+        )
+        self.intervention_k = (
+            getattr(spec_config, "intervention_k", 1.0)
+            if spec_config is not None
+            else 1.0
+        )
+        self.return_intervention_info = (
+            spec_config is not None
+            and getattr(spec_config, "return_intervention_info", False)
+        )
+
     def forward(
         self,
         metadata: SpecDecodeMetadata,
@@ -166,7 +180,7 @@ class RejectionSampler(nn.Module):
             sampling_metadata,
         )
 
-        output_token_ids = rejection_sample(
+        output_token_ids, token_source, teacher_logits = rejection_sample(
             metadata.draft_token_ids,
             metadata.num_draft_tokens,
             metadata.max_spec_len,
@@ -178,6 +192,9 @@ class RejectionSampler(nn.Module):
             synthetic_mode=self.synthetic_mode,
             synthetic_conditional_rates=self.synthetic_conditional_rates,
             use_fp64_gumbel=self.use_fp64_gumbel,
+            intervention_mode=self.intervention_mode,
+            intervention_k=self.intervention_k,
+            return_intervention_info=self.return_intervention_info,
         )
 
         logprobs_tensors = None
@@ -194,6 +211,8 @@ class RejectionSampler(nn.Module):
         return SamplerOutput(
             sampled_token_ids=output_token_ids,
             logprobs_tensors=logprobs_tensors,
+            token_source=token_source,
+            teacher_logits=teacher_logits,
         )
 
     def _get_logprobs_tensors(
@@ -391,6 +410,22 @@ class RejectionSampler(nn.Module):
         return result
 
 
+def _gather_teacher_logits_v1(
+    teacher_logits: torch.Tensor,  # [batch_size, max_spec_len + 1, vocab_size]
+    cu_num_draft_tokens: torch.Tensor,  # [batch_size]
+    target_logits: torch.Tensor,  # [num_tokens, vocab_size]
+    num_draft_tokens: list[int],
+) -> torch.Tensor:
+    """Copy target_logits rows into teacher_logits per-request, per-position."""
+    start = 0
+    for req_idx, n in enumerate(num_draft_tokens):
+        if n > 0:
+            end = int(cu_num_draft_tokens[req_idx].item())
+            teacher_logits[req_idx, :n, :] = target_logits[start:end, :]
+            start = end
+    return teacher_logits
+
+
 def rejection_sample(
     # [num_tokens]
     draft_token_ids: torch.Tensor,
@@ -409,7 +444,10 @@ def rejection_sample(
     synthetic_mode: bool = False,
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64_gumbel: bool = False,
-) -> torch.Tensor:
+    intervention_mode: bool = False,
+    intervention_k: float = 1.0,
+    return_intervention_info: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     assert draft_token_ids.ndim == 1
     assert draft_probs is None or draft_probs.ndim == 2
     assert cu_num_draft_tokens.ndim == 1
@@ -431,6 +469,25 @@ def rejection_sample(
         dtype=torch.int32,  # Consistent with SamplerOutput.sampled_token_ids.
         device=device,
     )
+
+    # Allocate intervention-mode outputs.
+    token_source: torch.Tensor | None = None
+    teacher_logits: torch.Tensor | None = None
+    if intervention_mode:
+        token_source = torch.full(
+            (batch_size, max_spec_len + 1),
+            -1,
+            dtype=torch.int32,
+            device=device,
+        )
+    if return_intervention_info:
+        teacher_logits = torch.zeros(
+            batch_size,
+            max_spec_len + 1,
+            vocab_size,
+            dtype=torch.float32,
+            device=device,
+        )
 
     if sampling_metadata.all_greedy:
         is_greedy = None
@@ -464,9 +521,11 @@ def rejection_sample(
             uniform_probs,
             synthetic_conditional_rates,
             SYNTHETIC_MODE=synthetic_mode,
+            INTERVENTION_MODE=intervention_mode,
+            token_source_ptr=token_source,
         )
         if sampling_metadata.all_greedy:
-            return output_token_ids
+            return output_token_ids, token_source, teacher_logits
 
     # Compute probability distribution from target logits.
     target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
@@ -484,6 +543,7 @@ def rejection_sample(
         sampling_metadata,
         device,
         use_fp64_gumbel,
+        intervention_mode=intervention_mode,
     )
 
     # Rejection sampling for random sampling requests.
@@ -503,8 +563,21 @@ def rejection_sample(
         synthetic_conditional_rates,
         NO_DRAFT_PROBS=draft_probs is None,
         SYNTHETIC_MODE=synthetic_mode,
+        INTERVENTION_MODE=intervention_mode,
+        intervention_k=intervention_k,
+        token_source_ptr=token_source,
     )
-    return output_token_ids
+
+    # Gather teacher logits for intervention mode.
+    if return_intervention_info and teacher_logits is not None:
+        teacher_logits = _gather_teacher_logits_v1(
+            teacher_logits,
+            cu_num_draft_tokens,
+            target_logits,
+            num_draft_tokens,
+        )
+
+    return output_token_ids, token_source, teacher_logits
 
 
 def apply_sampling_constraints(
@@ -674,6 +747,7 @@ def sample_recovered_tokens(
     sampling_metadata: SamplingMetadata,
     device: torch.device,
     use_fp64_gumbel: bool = False,
+    intervention_mode: bool = False,
 ) -> torch.Tensor:
     # NOTE(woosuk): Create only one distribution for each request.
     batch_size = len(num_draft_tokens)
@@ -706,6 +780,7 @@ def sample_recovered_tokens(
         BLOCK_SIZE,
         NO_DRAFT_PROBS=draft_probs is None,
         USE_FP64_GUMBEL=use_fp64_gumbel,
+        INTERVENTION_MODE=intervention_mode,
     )
     return recovered_token_ids
 
@@ -723,6 +798,8 @@ def rejection_greedy_sample_kernel(
     uniform_probs_ptr,  # [num_tokens] or None (synthetic mode only)
     synthetic_conditional_rates_ptr,  # [num_speculative_tokens] or None
     SYNTHETIC_MODE: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
+    token_source_ptr,  # [batch_size, max_spec_len + 1] or None
 ):
     req_idx = tl.program_id(0)
     # FIXME(woosuk): Because is_greedy_ptr is not None at profiling run,
@@ -754,9 +831,15 @@ def rejection_greedy_sample_kernel(
                 output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
                 token_id,
             )
+            if INTERVENTION_MODE:
+                tl.store(
+                    token_source_ptr + req_idx * (max_spec_len + 1) + pos,
+                    0 if not rejected else 1,
+                )
 
-    if not rejected:
-        # If all tokens are accepted, append the bonus token.
+    if not rejected and not INTERVENTION_MODE:
+        # If all tokens are accepted and not in intervention mode,
+        # append the bonus token. Intervention mode skips the bonus.
         bonus_token_id = tl.load(bonus_token_ids_ptr + req_idx)
         tl.store(
             output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens,
@@ -781,11 +864,14 @@ def rejection_random_sample_kernel(
     synthetic_conditional_rates_ptr,  # [num_speculative_tokens] or None
     NO_DRAFT_PROBS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
+    intervention_k,  # float, only used when INTERVENTION_MODE=True
+    token_source_ptr,  # [batch_size, max_spec_len + 1] or None
 ):
     req_idx = tl.program_id(0)
     is_greedy = tl.load(is_greedy_ptr + req_idx)
     if is_greedy:
-        # Early exit for greedy sampling requests.
+        # Early exit for non-greedy sampling requests.
         return
 
     start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
@@ -800,6 +886,24 @@ def rejection_random_sample_kernel(
             if SYNTHETIC_MODE:
                 rate = tl.load(synthetic_conditional_rates_ptr + pos)
                 accepted = uniform_prob < rate
+            elif INTERVENTION_MODE:
+                if NO_DRAFT_PROBS:
+                    draft_prob = 1
+                else:
+                    draft_prob = tl.load(
+                        draft_probs_ptr
+                        + (start_idx + pos) * vocab_size
+                        + draft_token_id
+                    )
+                target_prob = tl.load(
+                    target_probs_ptr + (start_idx + pos) * vocab_size + draft_token_id
+                )
+                # P_intervene = min(k * max(0, 1 - π_T/π_S), 1)
+                prob_ratio = target_prob / draft_prob if draft_prob > 0 else 0.0
+                p_intervene = tl.minimum(
+                    intervention_k * tl.maximum(0.0, 1.0 - prob_ratio), 1.0
+                )
+                accepted = uniform_prob >= p_intervene
             else:
                 if NO_DRAFT_PROBS:
                     draft_prob = 1
@@ -823,9 +927,15 @@ def rejection_random_sample_kernel(
             tl.store(
                 output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos, token_id
             )
+            if INTERVENTION_MODE:
+                tl.store(
+                    token_source_ptr + req_idx * (max_spec_len + 1) + pos,
+                    0 if not rejected else 1,
+                )
 
-    if not rejected:
-        # If all tokens are accepted, append the bonus token.
+    if not rejected and not INTERVENTION_MODE:
+        # If all tokens are accepted and not in intervention mode,
+        # append the bonus token. Intervention mode skips the bonus.
         bonus_token_id = tl.load(bonus_token_ids_ptr + req_idx)
         tl.store(
             output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens,
@@ -869,6 +979,7 @@ def sample_recovered_tokens_kernel(
     BLOCK_SIZE: tl.constexpr,
     NO_DRAFT_PROBS: tl.constexpr,
     USE_FP64_GUMBEL: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
@@ -894,7 +1005,14 @@ def sample_recovered_tokens_kernel(
         vocab_offset = v + tl.arange(0, BLOCK_SIZE)
         vocab_mask = vocab_offset < vocab_size
 
-        if NO_DRAFT_PROBS:
+        if INTERVENTION_MODE:
+            # Sample from teacher distribution directly, not residual.
+            prob = tl.load(
+                target_probs_ptr + token_idx * vocab_size + vocab_offset,
+                mask=vocab_mask,
+                other=0.0,
+            )
+        elif NO_DRAFT_PROBS:
             prob = tl.load(
                 target_probs_ptr + token_idx * vocab_size + vocab_offset,
                 mask=(vocab_mask & (vocab_offset != draft_token_id)),

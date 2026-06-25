@@ -177,6 +177,9 @@ class RequestState:
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
+        # Intervention-mode accumulation (PSOPD)
+        self.token_sources_chunks: list[list[int]] = []
+        self.teacher_logits_chunks: list[np.ndarray] = []
 
         # Stream Interval
         self.stream_interval = stream_interval
@@ -309,6 +312,16 @@ class RequestState:
 
         external_req_id = self.external_req_id
 
+        # Gather accumulated intervention-mode data for this step.
+        token_sources: list[int] | None = None
+        teacher_logits: np.ndarray | None = None
+        if self.token_sources_chunks:
+            token_sources = [
+                s for chunk in self.token_sources_chunks for s in chunk
+            ]
+        if self.teacher_logits_chunks:
+            teacher_logits = np.concatenate(self.teacher_logits_chunks, axis=0)
+
         if pooling_output is not None:
             return self._new_request_output(
                 external_req_id,
@@ -327,7 +340,12 @@ class RequestState:
             external_req_id = self.parent_req.external_req_id
 
         return self._new_request_output(
-            external_req_id, outputs, finished, kv_transfer_params
+            external_req_id,
+            outputs,
+            finished,
+            kv_transfer_params,
+            token_sources=token_sources,
+            teacher_logits=teacher_logits,
         )
 
     def _new_request_output(
@@ -336,6 +354,8 @@ class RequestState:
         outputs: list[CompletionOutput] | list[PoolingOutput],
         finished: bool,
         kv_transfer_params: dict[str, Any] | None = None,
+        token_sources: list[int] | None = None,
+        teacher_logits: np.ndarray | None = None,
     ) -> RequestOutput | PoolingRequestOutput:
         # If prompt embeds were used, put placeholder prompt token ids
         prompt_token_ids = self.prompt_token_ids
@@ -371,6 +391,8 @@ class RequestState:
             kv_transfer_params=kv_transfer_params,
             num_cached_tokens=self.num_cached_tokens,
             metrics=self.stats,
+            token_sources=token_sources,
+            teacher_logits=teacher_logits,
         )
 
     def _new_completion_output(
@@ -623,6 +645,14 @@ class OutputProcessor:
             if engine_core_output.routed_experts is not None:
                 req_state.routed_experts_chunks.append(
                     engine_core_output.routed_experts
+                )
+            if engine_core_output.token_sources is not None:
+                req_state.token_sources_chunks.append(
+                    engine_core_output.token_sources
+                )
+            if engine_core_output.teacher_logits is not None:
+                req_state.teacher_logits_chunks.append(
+                    engine_core_output.teacher_logits
                 )
 
             if req_state.is_prefilling:

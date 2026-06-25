@@ -246,6 +246,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         async_output_copy_stream: torch.cuda.Stream,
         vocab_size: int,
         routed_experts: RoutedExpertsTensors | None = None,
+        token_source: torch.Tensor | None = None,
+        teacher_logits: torch.Tensor | None = None,
     ):
         self._model_runner_output = model_runner_output
         self._invalid_req_indices = invalid_req_indices
@@ -259,6 +261,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         self.vocab_size = vocab_size
         self._logprobs_tensors = logprobs_tensors
         self._routed_experts = routed_experts
+        self._token_source = token_source
+        self._teacher_logits = teacher_logits
 
         # Initiate the copy on a separate stream, but do not synchronize it.
         default_stream = torch.cuda.current_stream()
@@ -275,6 +279,16 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             self._routed_experts_cpu = (
                 self._routed_experts.to_cpu_nonblocking()
                 if self._routed_experts is not None
+                else None
+            )
+            self._token_source_cpu = (
+                self._token_source.to("cpu", non_blocking=True)
+                if self._token_source is not None
+                else None
+            )
+            self._teacher_logits_cpu = (
+                self._teacher_logits.to("cpu", non_blocking=True)
+                if self._teacher_logits is not None
                 else None
             )
             self.async_copy_ready_event.record()
@@ -312,6 +326,24 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         if self._routed_experts_cpu is not None:
             output.routed_experts = self._routed_experts_cpu.tolists()
         del self._routed_experts
+
+        # Intervention-mode outputs.
+        if self._token_source_cpu is not None:
+            output.token_sources = dict(
+                zip(
+                    output.req_ids,
+                    self._token_source_cpu.tolist(),
+                )
+            )
+            del self._token_source
+        if self._teacher_logits_cpu is not None:
+            output.teacher_logits = dict(
+                zip(
+                    output.req_ids,
+                    [arr for arr in self._teacher_logits_cpu.numpy()],
+                )
+            )
+            del self._teacher_logits
 
         return output
 
@@ -4593,6 +4625,26 @@ class GPUModelRunner(
                     routing_data=self.routed_experts_cpu[:total].numpy(),
                     slot_mapping=self.routed_experts_slot_mapping_cpu[:total].numpy(),
                 )
+            # Sync path: populate intervention-mode outputs directly
+            # (the async path handles this inside
+            # AsyncGPUModelRunnerOutput.get_output()).
+            if getattr(sampler_output, "token_source", None) is not None:
+                ts_cpu = sampler_output.token_source.to(
+                    "cpu", non_blocking=False
+                )
+                output.token_sources = dict(
+                    zip(output.req_ids, ts_cpu.tolist())
+                )
+            if getattr(sampler_output, "teacher_logits", None) is not None:
+                tl_cpu = sampler_output.teacher_logits.to(
+                    "cpu", non_blocking=False
+                )
+                output.teacher_logits = dict(
+                    zip(
+                        output.req_ids,
+                        [arr for arr in tl_cpu.numpy()],
+                    )
+                )
             return output
 
         with record_function_or_nullcontext(
@@ -4629,6 +4681,8 @@ class GPUModelRunner(
                 async_output_copy_stream=self._get_or_create_async_output_copy_stream(),
                 vocab_size=self.input_batch.vocab_size,
                 routed_experts=routed_experts_snapshot,
+                token_source=sampler_output.token_source,
+                teacher_logits=sampler_output.teacher_logits,
             )
         with record_function_or_nullcontext(
             "gpu_model_runner: set_async_sampled_token_ids"
