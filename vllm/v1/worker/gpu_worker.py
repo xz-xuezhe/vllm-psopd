@@ -368,6 +368,11 @@ class Worker(WorkerBase):
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
 
+    def reload_draft_weights(self, *args, **kwargs) -> None:
+        # PSOPD on-policy distillation: sync the trained student into the vLLM
+        # draft model after each optimizer step.
+        self.model_runner.reload_draft_weights(*args, **kwargs)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much

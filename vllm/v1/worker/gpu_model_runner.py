@@ -5371,6 +5371,34 @@ class GPUModelRunner(
 
         return None
 
+    def reload_draft_weights(
+        self,
+        state_dict: dict[str, torch.Tensor],
+    ) -> None:
+        """Reload the draft (student) model weights in-place from an HF state_dict.
+
+        PSOPD on-policy distillation: sync the trained student into the vLLM draft
+        model after each optimizer step. The draft model's own ``load_weights``
+        performs the HF->vLLM name mapping (incl. fused qkv_proj / gate_up_proj),
+        so a plain by-name ``copy_`` is NOT used. In-process executor: zero
+        serialization (state_dict tensors are passed by reference).
+        """
+        drafter = getattr(self, "drafter", None)
+        draft_model = getattr(drafter, "model", None) if drafter is not None else None
+        if draft_model is None:
+            raise RuntimeError(
+                "reload_draft_weights: no draft model present "
+                "(requires a draft_model speculative config)"
+            )
+        weights = list(state_dict.items())
+        loaded = draft_model.load_weights(weights)
+        n_loaded = len(loaded) if loaded is not None else len(weights)
+        logger.info_once(
+            "Reloaded draft model weights inplace (%d params from %d tensors).",
+            n_loaded,
+            len(weights),
+        )
+
     def reload_weights(
         self,
         weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
