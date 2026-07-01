@@ -373,6 +373,11 @@ class Worker(WorkerBase):
         # draft model after each optimizer step.
         self.model_runner.reload_draft_weights(*args, **kwargs)
 
+    def set_intervention_k(self, *args, **kwargs) -> None:
+        # PSOPD on-policy distillation: dynamically adjust the teacher
+        # intervention rate at runtime.
+        self.model_runner.set_intervention_k(*args, **kwargs)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much

@@ -5371,6 +5371,28 @@ class GPUModelRunner(
 
         return None
 
+    def set_intervention_k(self, k: float) -> None:
+        """Update the intervention coefficient for the rejection sampler.
+
+        PSOPD on-policy distillation: dynamically adjust the teacher
+        intervention rate at runtime without restarting the engine.
+
+        Args:
+            k: New intervention coefficient. k=1 gives standard spec-decoding
+                acceptance equivalence. k>1 increases teacher intervention rate.
+        """
+        rejection_sampler = getattr(self, "rejection_sampler", None)
+        if rejection_sampler is None:
+            raise RuntimeError(
+                "set_intervention_k: no rejection sampler present "
+                "(requires a speculative config)"
+            )
+        old_k = rejection_sampler.intervention_k
+        rejection_sampler.intervention_k = k
+        logger.info(
+            "Updated intervention_k: %.4f -> %.4f.", old_k, k,
+        )
+
     def reload_draft_weights(
         self,
         state_dict: dict[str, torch.Tensor],
