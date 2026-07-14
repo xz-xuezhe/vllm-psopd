@@ -43,6 +43,13 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 k: v.to_cpu_nonblocking() if v is not None else None
                 for k, v in self.model_runner_output.prompt_logprobs_dict.items()
             }
+            # Intervention-mode fields
+            self.token_source: np.ndarray | None = None
+            if sampler_output.token_source is not None:
+                self.token_source = async_copy_to_np(sampler_output.token_source)
+            self.teacher_logits: np.ndarray | None = None
+            if sampler_output.teacher_logits is not None:
+                self.teacher_logits = async_copy_to_np(sampler_output.teacher_logits)
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
@@ -66,6 +73,22 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.logprobs_tensors is not None:
             self.model_runner_output.logprobs = self.logprobs_tensors.tolists()
         self.model_runner_output.prompt_logprobs_dict = self.prompt_logprobs_dict
+
+        # Intervention-mode fields: convert req_id → numpy for each request
+        if self.token_source is not None:
+            self.model_runner_output.token_sources = dict(
+                zip(
+                    self.model_runner_output.req_ids,
+                    self.token_source.tolist(),
+                )
+            )
+        if self.teacher_logits is not None:
+            self.model_runner_output.teacher_logits = dict(
+                zip(
+                    self.model_runner_output.req_ids,
+                    [arr for arr in self.teacher_logits],
+                )
+            )
         return self.model_runner_output
 
 

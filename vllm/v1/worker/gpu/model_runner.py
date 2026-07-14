@@ -362,6 +362,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_encoder_cache()
         self.reset_mm_cache()
 
+    def reload_draft_weights(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Reload draft (student) model weights via direct GPU copy.
+
+        Called by ``LLM.reload_draft_weights`` for in-process weight sync
+        between the trainer and vLLM's draft model.
+        """
+        if self.speculator is None:
+            logger.warning(
+                "reload_draft_weights called but no speculator is configured. "
+                "Skipping."
+            )
+            return
+        draft_model = self.speculator.model
+        draft_sd = draft_model.state_dict()
+        for name, param in draft_sd.items():
+            if name in state_dict:
+                param.data.copy_(state_dict[name].data)
+        torch.cuda.synchronize()
+
+    def set_intervention_k(self, k: float) -> None:
+        """Update the intervention coefficient for the next rejection sample.
+
+        The rejection sampler reads this value at kernel launch.
+        """
+        if self.rejection_sampler is not None:
+            self.rejection_sampler.intervention_k = float(k)
+
     def apply_sparse_weight_patches(self, *args, **kwargs) -> None:
         # TODO: Use full version instead of import when fully migrated to v2
         from vllm.v1.worker.gpu_model_runner import GPUModelRunner as GPUModelRunnerV1

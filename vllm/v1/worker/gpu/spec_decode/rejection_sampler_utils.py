@@ -200,10 +200,17 @@ def _rejection_kernel(
     pos_ptr,
     # [num_speculative_steps]
     synthetic_conditional_rates_ptr,
+    # Intervention-mode outputs (only valid when INTERVENTION_MODE=True)
+    # [num_reqs, num_speculative_steps + 1]
+    token_source_ptr,
+    token_source_stride,
+    # scalar
+    intervention_k,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
@@ -221,6 +228,11 @@ def _rejection_kernel(
         if accepted:
             logit_idx = start_idx + i
             draft_sampled = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+            # Initialize token source to student (0); will be updated on rejection.
+            if INTERVENTION_MODE:
+                tl.store(
+                    token_source_ptr + req_idx * token_source_stride + i, 0
+                )
             if temp == 0.0:
                 # Greedy sampling. Accept IFF draft matches target argmax.
                 # NOTE: Target argmax is stored directly so that resampling
@@ -252,6 +264,10 @@ def _rejection_kernel(
                     sampled_ptr + req_idx * sampled_stride + i,
                     draft_sampled if accepted else target_argmax,
                 )
+                if INTERVENTION_MODE and not accepted:
+                    tl.store(
+                        token_source_ptr + req_idx * token_source_stride + i, 1
+                    )
             else:
                 target_logit = tl.load(
                     target_logits_ptr + logit_idx * target_logits_stride + draft_sampled
@@ -292,11 +308,24 @@ def _rejection_kernel(
                 if SYNTHETIC_MODE:
                     rate = tl.load(synthetic_conditional_rates_ptr + i)
                     accepted &= u < rate
+                elif INTERVENTION_MODE:
+                    # Intervention criterion:
+                    # P_intervene = min(k * max(0, 1 - π_T/π_S), 1)
+                    # = min(k * max(0, 1 - exp(target_lp - draft_lp)), 1)
+                    prob_ratio = tl.exp(target_log_prob - draft_log_prob)
+                    p_intervene = tl.minimum(
+                        intervention_k * tl.maximum(0.0, 1.0 - prob_ratio), 1.0
+                    )
+                    accepted &= u >= p_intervene
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
                     accepted &= target_log_prob > tl.log(u) + draft_log_prob
                 tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
+                if INTERVENTION_MODE and not accepted:
+                    tl.store(
+                        token_source_ptr + req_idx * token_source_stride + i, 1
+                    )
             rejected_step += accepted
     tl.store(rejected_steps_ptr + req_idx, rejected_step)
     tl.store(target_rejected_logsumexp_ptr + req_idx, target_lse)
@@ -340,6 +369,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_FP64: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -365,8 +395,9 @@ def _resample_kernel(
     ).to(tl.float32)
 
     # Compute the residual logits to resample the rejected token from.
-    if is_bonus:
-        # Bonus token (no rejections). Directly use the target logits.
+    if is_bonus or INTERVENTION_MODE:
+        # Bonus token (no rejections), or intervention mode (sample from
+        # teacher distribution directly, not from the residual).
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
         draft_logits = tl.load(
@@ -452,6 +483,7 @@ def _insert_resampled_kernel(
     # [max_num_reqs]
     temp_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    INTERVENTION_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
@@ -460,11 +492,20 @@ def _insert_resampled_kernel(
     resample_token_idx = start_idx + num_sampled
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
 
-    # Increment the number of sampled tokens.
-    tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
-
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
+    if INTERVENTION_MODE and is_bonus:
+        # Intervention mode skips the bonus token — each step produces
+        # exactly one negotiated token (K student-drafted, with teacher
+        # replacement on rejection). The bonus is a spec-decoding
+        # correctness mechanism that is unnecessary for training rollouts.
+        return
+    # Increment the number of sampled tokens. Must happen before the
+    # greedy early-return below (the kernel already wrote to sampled
+    # via _rejection_kernel), and must be skipped for intervention-mode
+    # bonus tokens (handled above).
+    tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
+
     if temp == 0.0 and not is_bonus:
         # Greedy + non-bonus token. The target argmax is already
         # in the sampled tensor.
@@ -515,7 +556,10 @@ def rejection_sample(
     # [num_speculative_steps]
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    intervention_mode: bool = False,
+    intervention_k: float = 1.0,
+    return_intervention_info: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
@@ -580,6 +624,27 @@ def rejection_sample(
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
     target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
+
+    # Allocate intervention-mode outputs.
+    token_source: torch.Tensor | None = None
+    teacher_logits_out: torch.Tensor | None = None
+    if intervention_mode:
+        # token_source is always properly sized when the kernel may write to it.
+        token_source = target_logits.new_empty(
+            num_reqs, num_speculative_steps + 1, dtype=torch.int32
+        )
+        token_source.fill_(-1)  # -1 = padding / not-yet-set
+    else:
+        token_source = target_logits.new_empty(1, 1, dtype=torch.int32)
+    if return_intervention_info:
+        teacher_logits_out = target_logits.new_empty(
+            num_reqs,
+            num_speculative_steps + 1,
+            vocab_size,
+            dtype=target_logits.dtype,
+        )
+    else:
+        teacher_logits_out = target_logits.new_empty(1, 1, 1)
     _rejection_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -608,10 +673,14 @@ def rejection_sample(
         seed,
         pos,
         synthetic_conditional_rates,
+        token_source,
+        token_source.stride(0),
+        intervention_k,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+        INTERVENTION_MODE=intervention_mode,
         num_warps=1,
     )
 
@@ -650,6 +719,7 @@ def rejection_sample(
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_FP64=use_fp64,
+        INTERVENTION_MODE=intervention_mode,
     )
 
     # Insert the resampled tokens into the output sampled.
@@ -666,5 +736,31 @@ def rejection_sample(
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        INTERVENTION_MODE=intervention_mode,
     )
-    return sampled, num_sampled
+    if return_intervention_info:
+        # Gather teacher logits: for each draft position (expanded_local_pos <
+        # num_speculative_steps), copy the corresponding row from target_logits
+        # into teacher_logits_out[req_idx, step_idx, :].
+        is_draft = expanded_local_pos < num_speculative_steps
+        draft_indices = torch.where(is_draft)[0]
+        if draft_indices.numel() > 0:
+            req_idx = expanded_idx_mapping[draft_indices]
+            step_idx = expanded_local_pos[draft_indices]
+            # Filter out padding / masked entries that may have stale
+            # expanded_idx_mapping values >= num_reqs.
+            valid = (
+                (req_idx >= 0)
+                & (req_idx < num_reqs)
+                & (step_idx >= 0)
+                & (step_idx <= num_speculative_steps)
+            )
+            req_idx = req_idx[valid]
+            step_idx = step_idx[valid]
+            draft_indices = draft_indices[valid]
+            if draft_indices.numel() > 0:
+                teacher_logits_out[req_idx, step_idx] = target_logits[
+                    draft_indices
+                ]
+        return sampled, num_sampled, token_source, teacher_logits_out
+    return sampled, num_sampled, None, None
